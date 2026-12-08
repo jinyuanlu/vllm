@@ -1845,10 +1845,10 @@ class Scheduler(SchedulerInterface):
         )
         step_retained_blocks = cow_retained_blocks + checkpoint_retained_blocks
         if step_retained_blocks:
-            # The copies and checkpoints run with this step's execution; the
-            # first non-empty step at or after it gets seq `sched_step_seq + 1`
-            # (0-token steps do not advance the seq), and its completion implies
-            # they have run.
+            # The copies and checkpoints run with this step's execution; every
+            # KV-writing step (non-empty batch or step carrying copies or
+            # checkpoints) gets seq `sched_step_seq + 1`, and its completion
+            # implies they have run.
             self._free_cow_retained_blocks(
                 step_retained_blocks, self.sched_step_seq + 1
             )
@@ -1923,9 +1923,10 @@ class Scheduler(SchedulerInterface):
         # Connector-only block state must not be dispatched to workers.
         scheduler_output.kv_connector_block_state = None
 
-        # Advance the fence only for non-empty steps (those that actually
-        # write KV and have their output processed later in update_from_output).
-        if self.defer_block_free and total_num_scheduled_tokens > 0:
+        # Advance the fence for every step that writes KV (non-empty batch, or
+        # a 0-token step carrying CoW block copies / Mamba prefill checkpoints)
+        # and has its output processed later in update_from_output.
+        if self.defer_block_free and self._step_writes_kv(scheduler_output):
             self.sched_step_seq += 1
 
         if hold is not None:
@@ -2567,7 +2568,7 @@ class Scheduler(SchedulerInterface):
 
         # Every GPU write enqueued by this and earlier steps has completed, so it is
         # safe to return deferred-free blocks to the pool.
-        if self.defer_block_free and scheduler_output.total_num_scheduled_tokens > 0:
+        if self.defer_block_free and self._step_writes_kv(scheduler_output):
             self.processed_step_seq += 1
             self._drain_deferred_frees()
             self._drain_deferred_loads()
@@ -3542,6 +3543,14 @@ class Scheduler(SchedulerInterface):
     def set_pause_state(self, pause_state: PauseState) -> None:
         logger.info("setting pause state to %s", pause_state.name)
         self._pause_state = pause_state
+
+    @staticmethod
+    def _step_writes_kv(scheduler_output: SchedulerOutput) -> bool:
+        return (
+            scheduler_output.total_num_scheduled_tokens > 0
+            or bool(scheduler_output.kv_cache_block_copies)
+            or bool(scheduler_output.mamba_prefill_checkpoints)
+        )
 
     def _request_blocks_can_be_freed(self, request: Request) -> bool:
         # We must defer freeing blocks if an async kv connector may

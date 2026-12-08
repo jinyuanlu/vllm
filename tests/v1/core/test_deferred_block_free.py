@@ -646,3 +646,119 @@ def test_abort_deferred_async_load_frees_after_inflight_step():
         scheduler.update_from_output(output, _make_model_runner_output(output))
     assert not scheduler.deferred_frees
     assert pool.get_num_free_blocks() > num_free_held
+
+
+def test_zero_token_cow_step_advances_fence_and_drains_retentions():
+    """A 0-token step that carries CoW copies writes KV and must advance the
+    step fence so its retained endpoints drain when that step completes."""
+    scheduler = create_scheduler(
+        model=MODEL,
+        async_scheduling=True,
+        enable_prefix_caching=True,
+        use_kv_connector=mock_kv(matched_tokens=0, is_async=False),
+    )
+    scheduler.defer_block_free = True
+    pool = scheduler.kv_cache_manager.block_pool
+    manager = scheduler.kv_cache_manager.coordinator.single_type_managers[0]
+
+    # Park an async KV load while queuing a CoW copy on the same 0-token step.
+    importer = create_requests(
+        num_requests=1, num_tokens=NUM_PROMPT_TOKENS, max_tokens=5, req_ids=["imp"]
+    )[0]
+    scheduler.add_request(importer)
+    src_block, dst_block = pool.get_new_blocks(2)
+    block_copy = KVCacheBlockCopy(
+        src_block_id=src_block.block_id, dst_block_id=dst_block.block_id
+    )
+    manager._pending_cow_copies.append((src_block, dst_block))
+    connector = scheduler.connector
+    assert connector is not None
+    with patch.object(
+        connector,
+        "get_num_new_matched_tokens",
+        return_value=(2 * scheduler.block_size, True),
+    ):
+        out0 = scheduler.schedule()
+
+    assert importer.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert out0.total_num_scheduled_tokens == 0
+    assert out0.kv_cache_block_copies == [block_copy]
+    assert src_block.ref_cnt == 1
+    assert dst_block.ref_cnt == 1
+
+    # Exhaust the rest of the pool so only the copy endpoints can satisfy a
+    # later 2-block request.
+    pool.get_new_blocks(pool.get_num_free_blocks())
+    late = create_requests(
+        num_requests=1,
+        num_tokens=2 * scheduler.block_size,
+        max_tokens=5,
+        req_ids=["late"],
+    )[0]
+    scheduler.add_request(late)
+    out1 = scheduler.schedule()
+    assert not out1.scheduled_new_reqs
+    assert scheduler.deferred_frees
+
+    # Once the 0-token copy step completes, its retained blocks must return to
+    # the pool immediately so the waiting request can be scheduled.
+    scheduler.update_from_output(out0, _make_model_runner_output(out0))
+    assert src_block.ref_cnt == 0
+    assert dst_block.ref_cnt == 0
+    assert not scheduler.deferred_frees
+    assert pool.get_num_free_blocks() == 2
+
+    out2 = scheduler.schedule()
+    assert [r.req_id for r in out2.scheduled_new_reqs] == ["late"]
+
+
+def test_zero_token_cow_step_does_not_head_of_line_block_later_request_free():
+    """A 0-token CoW step between a running step and its request's abort must
+    not enqueue a higher fence ahead of a lower request-free fence in
+    `deferred_frees`, nor strand both entries in `_drain_deferred_frees`."""
+    scheduler = _create_deferring_scheduler()
+    pool = scheduler.kv_cache_manager.block_pool
+    manager = scheduler.kv_cache_manager.coordinator.single_type_managers[0]
+    num_free_initially = pool.get_num_free_blocks()
+
+    # Step 1: non-empty prefill step for req0 with max_tokens=1; async
+    # scheduling reserves 1 placeholder so req0 needs no further steps while
+    # out0 is still in flight.
+    req0 = create_requests(
+        num_requests=1,
+        num_tokens=NUM_PROMPT_TOKENS,
+        max_tokens=1,
+        stop_token_ids=[STOP_TOKEN_ID],
+        req_ids=["req0"],
+    )[0]
+    scheduler.add_request(req0)
+    out0 = scheduler.schedule()
+    assert out0.total_num_scheduled_tokens == NUM_PROMPT_TOKENS
+
+    # Step 2 (while step 1 is still in flight): 0-token step carrying a CoW
+    # block copy (no tokens scheduled since req0 awaits step 1 completion).
+    src_block, dst_block = pool.get_new_blocks(2)
+    manager._pending_cow_copies.append((src_block, dst_block))
+    out1 = scheduler.schedule()
+    assert out1.total_num_scheduled_tokens == 0
+    assert out1.kv_cache_block_copies == [
+        KVCacheBlockCopy(
+            src_block_id=src_block.block_id, dst_block_id=dst_block.block_id
+        )
+    ]
+
+    # Abort req0 while both out0 and out1 are still in flight: the queued
+    # fences must stay monotonically non-decreasing.
+    scheduler.finish_requests(req0.request_id, RequestStatus.FINISHED_ABORTED)
+    fences = [fence for fence, _ in scheduler.deferred_frees]
+    assert fences == sorted(fences)
+
+    # Complete both steps in FIFO order with no further token steps.
+    scheduler.update_from_output(out0, _make_model_runner_output(out0))
+    scheduler.update_from_output(out1, _make_model_runner_output(out1))
+
+    assert not scheduler.deferred_frees
+    assert src_block.ref_cnt == 0
+    assert dst_block.ref_cnt == 0
+    assert pool.get_num_free_blocks() == num_free_initially
+    assert scheduler.kv_cache_manager.reset_prefix_cache() is True
