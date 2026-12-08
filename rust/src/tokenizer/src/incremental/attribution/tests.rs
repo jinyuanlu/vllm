@@ -664,3 +664,32 @@ fn attribution_excludes_prompt_context() {
         expected_full: decoded("!", &[b'!' as u32], &[visible(0)]),
     });
 }
+
+#[test]
+fn decoded_text_strip_framing_prefix_handles_straddling_and_zero_width_tokens() {
+    // Pure framing token dropped while straddling visible and zero-width tokens stay anchored.
+    let mut dt = decoded(
+        "\n\nbody",
+        &[1, 2, 3, 4],
+        &[visible(0), zero_width(1), visible(1), zero_width(2)],
+    );
+    dt.strip_framing_prefix(2);
+    assert_eq!(
+        dt,
+        decoded(
+            "body",
+            &[2, 3, 4],
+            &[zero_width(0), visible(0), zero_width(0)],
+        )
+    );
+
+    // Zero-length framing strip is a no-op.
+    let before = dt.clone();
+    dt.strip_framing_prefix(0);
+    assert_eq!(dt, before);
+
+    // Pure-framing slice with no body text drops the framing token cleanly.
+    let mut pure = decoded("\n\n", &[10, 11], &[visible(0), zero_width(2)]);
+    pure.strip_framing_prefix(2);
+    assert_eq!(pure, decoded("", &[11], &[zero_width(0)]));
+}

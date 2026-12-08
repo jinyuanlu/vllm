@@ -121,6 +121,63 @@ impl DecodedText {
         prefix
     }
 
+    /// Strip a leading template-framing slice `[0, len)` while conserving
+    /// attributions for tokens whose text extends past `len` and zero-width
+    /// tokens adjacent to the framing.
+    ///
+    /// Tokens wholly contained in `[0, len)` are dropped; a visible token
+    /// starting before `len` whose span reaches beyond `len` is re-anchored at
+    /// byte `0` of the remaining text. Relative order is preserved.
+    ///
+    /// Panics if `len` is not a char boundary, via `String::drain`.
+    pub fn strip_framing_prefix(&mut self, len: usize) {
+        if len == 0 {
+            return;
+        }
+        let old_text_len = offset_as_u32(self.text.len());
+        self.text.drain(..len);
+        let len = offset_as_u32(len);
+
+        let old_attributions = take(&mut self.attributions);
+        for (index, attribution) in old_attributions.iter().copied().enumerate() {
+            match attribution.anchor {
+                TokenAnchor::ZeroWidth { byte_offset } => {
+                    self.attributions.push(TokenAttribution {
+                        token_id: attribution.token_id,
+                        anchor: TokenAnchor::ZeroWidth {
+                            byte_offset: byte_offset.saturating_sub(len),
+                        },
+                    });
+                }
+                TokenAnchor::Visible { byte_offset } if byte_offset >= len => {
+                    self.attributions.push(TokenAttribution {
+                        token_id: attribution.token_id,
+                        anchor: TokenAnchor::Visible {
+                            byte_offset: byte_offset - len,
+                        },
+                    });
+                }
+                TokenAnchor::Visible { byte_offset } => {
+                    let end_offset = old_attributions[index + 1..]
+                        .iter()
+                        .find_map(|next| match next.anchor {
+                            TokenAnchor::Visible {
+                                byte_offset: next_offset,
+                            } if next_offset > byte_offset => Some(next_offset),
+                            _ => None,
+                        })
+                        .unwrap_or(old_text_len);
+                    if end_offset > len {
+                        self.attributions.push(TokenAttribution {
+                            token_id: attribution.token_id,
+                            anchor: TokenAnchor::Visible { byte_offset: 0 },
+                        });
+                    }
+                }
+            }
+        }
+    }
+
     /// Append another decoded fragment, rebasing its token anchors.
     pub fn append(&mut self, other: Self) {
         if self.is_empty() {

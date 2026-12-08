@@ -605,3 +605,167 @@ fn delimited_framing_preserves_body_token_attributions() {
     assert_eq!(collected.reasoning_ids, [3, 4]);
     assert_eq!(collected.content_ids, [9]);
 }
+
+#[test]
+fn delimited_framing_preserves_straddling_bpe_and_zero_width_attributions() {
+    // 1) Single BPE tokens straddling after_start ("\nreason") and after_end ("\n\nanswer").
+    let straddle_tokenizer = Arc::new(
+        fake_tokenizer()
+            .with_regular_token("\nreason", 300)
+            .with_regular_token("\n\nanswer", 301),
+    );
+    let ids = straddle_tokenizer.encode("<think>\nreason\n</think>\n\nanswer", false).unwrap();
+    assert_eq!(
+        ids,
+        vec![THINK_START_ID, 300, b'\n' as u32, THINK_END_ID, 301]
+    );
+
+    for per_token in [false, true] {
+        let mut parser = Qwen3ReasoningParser::create(ReasoningParserContext {
+            tokenizer: Arc::clone(&straddle_tokenizer) as _,
+        })
+        .unwrap();
+        let chunks = if per_token {
+            ids.iter().map(|&id| decode_ids(straddle_tokenizer.as_ref(), &[id])).collect()
+        } else {
+            vec![decode_ids(straddle_tokenizer.as_ref(), &ids)]
+        };
+        let collected = collect_attributed(parser.as_mut(), chunks);
+        assert_eq!(collected.reasoning_text, "reason", "per_token={per_token}");
+        assert_eq!(collected.content_text, "answer", "per_token={per_token}");
+        assert_eq!(collected.reasoning_ids, [300], "per_token={per_token}");
+        assert_eq!(collected.content_ids, [301], "per_token={per_token}");
+    }
+
+    // 2) Zero-width tokens immediately after <think>, after after_start,
+    //    right before </think> (following before_end), immediately after
+    //    </think>, and after after_end must match between streaming and
+    //    single-batch execution.
+    let pieces = [
+        Some("<think>"),
+        None,
+        Some("\n"),
+        None,
+        Some("reason"),
+        Some("\n"),
+        None,
+        Some("</think>"),
+        None,
+        Some("\n\n"),
+        None,
+        Some("answer"),
+    ];
+    let token_chunks = attributed_chunks(&pieces);
+    let mut batched = DecodedText::default();
+    for chunk in &token_chunks {
+        batched.append(chunk.clone());
+    }
+
+    let mut parser_streamed = Qwen3ReasoningParser::new(Arc::new(fake_tokenizer())).unwrap();
+    let mut parser_batched = Qwen3ReasoningParser::new(Arc::new(fake_tokenizer())).unwrap();
+    let streamed_collected = collect_attributed(&mut parser_streamed, token_chunks);
+    let batched_collected = collect_attributed(&mut parser_batched, vec![batched]);
+    for collected in [&streamed_collected, &batched_collected] {
+        assert_eq!(collected.reasoning_text, "reason");
+        assert_eq!(collected.content_text, "answer");
+        assert_eq!(collected.reasoning_ids, [2, 4, 5, 7]);
+        assert_eq!(collected.content_ids, [9, 11, 12]);
+    }
+}
+
+#[test]
+fn delimited_framing_token_attributions_are_chunk_split_invariant() {
+    struct ChunkCase<'a> {
+        pieces: &'a [Option<&'a str>],
+        reasoning: &'a str,
+        content: &'a str,
+        reasoning_ids: &'a [u32],
+        content_ids: &'a [u32],
+    }
+
+    let cases = [
+        // BPE tokens straddling after_start & after_end
+        ChunkCase {
+            pieces: &[
+                Some("<think>"),
+                Some("\nstep"),
+                None,
+                Some("two"),
+                Some("\n"),
+                None,
+                Some("</think>"),
+                Some("\n\nreply"),
+            ],
+            reasoning: "steptwo",
+            content: "reply",
+            reasoning_ids: &[2, 3, 4, 6],
+            content_ids: &[8],
+        },
+        // Pure-framing "\n\n" between <think> and </think> leaves empty body and 0 body tokens
+        ChunkCase {
+            pieces: &[
+                Some("<think>"),
+                Some("\n\n"),
+                Some("</think>"),
+                Some("\n\n"),
+                Some("ok"),
+            ],
+            reasoning: "",
+            content: "ok",
+            reasoning_ids: &[],
+            content_ids: &[5],
+        },
+        // Zero-width tokens immediately after delimiters and across after_start / after_end
+        ChunkCase {
+            pieces: &[
+                Some("<think>"),
+                None,
+                Some("\n"),
+                None,
+                Some("rea"),
+                Some("\n"),
+                None,
+                Some("</think>"),
+                None,
+                Some("\n"),
+                None,
+                Some("\n"),
+                None,
+                Some("ans"),
+            ],
+            reasoning: "rea",
+            content: "ans",
+            reasoning_ids: &[2, 4, 5, 7],
+            content_ids: &[9, 11, 13, 14],
+        },
+    ];
+
+    for case in cases {
+        let chunks = attributed_chunks(case.pieces);
+        let n = chunks.len();
+        let combine = |slice: &[DecodedText]| {
+            let mut merged = DecodedText::default();
+            for item in slice {
+                merged.append(item.clone());
+            }
+            merged
+        };
+
+        // Test 1-token streaming, single-batch, and every 2-way split [..s], [s..]
+        let mut schedules: Vec<Vec<DecodedText>> = Vec::with_capacity(n + 3);
+        schedules.push(chunks.clone());
+        schedules.push(vec![combine(&chunks)]);
+        for split in 0..=n {
+            schedules.push(vec![combine(&chunks[..split]), combine(&chunks[split..])]);
+        }
+
+        for schedule in schedules {
+            let mut parser = Qwen3ReasoningParser::new(Arc::new(fake_tokenizer())).unwrap();
+            let collected = collect_attributed(&mut parser, schedule);
+            assert_eq!(collected.reasoning_text, case.reasoning);
+            assert_eq!(collected.content_text, case.content);
+            assert_eq!(collected.reasoning_ids, case.reasoning_ids);
+            assert_eq!(collected.content_ids, case.content_ids);
+        }
+    }
+}

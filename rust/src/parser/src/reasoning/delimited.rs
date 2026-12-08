@@ -257,7 +257,7 @@ impl DelimitedReasoningParser {
         loop {
             if !self.pending_after.is_empty() {
                 if self.buffer.text.starts_with(self.pending_after) {
-                    let _ = self.buffer.drain_prefix(self.pending_after.len());
+                    self.buffer.strip_framing_prefix(self.pending_after.len());
                 } else if !finishing && self.pending_after.starts_with(&self.buffer.text) {
                     break;
                 }
@@ -278,10 +278,12 @@ impl DelimitedReasoningParser {
             let boundary = alt((framed_marker, marker)).map(str::len).parse_next(&mut input);
             let body_len = match boundary {
                 Ok(boundary_len) => {
+                    let marker_len = marker.as_str().len();
+                    self.buffer.strip_framing_prefix(boundary_len - marker_len);
                     // Zero-width tokens before the delimiter stay in the current state.
                     let body = self.buffer.drain_prefix(0);
                     self.push_body(&mut delta, body);
-                    let _ = self.buffer.drain_prefix(boundary_len);
+                    self.buffer.strip_framing_prefix(marker_len);
                     self.current_in_reasoning = !self.current_in_reasoning;
                     self.pending_after = if self.current_in_reasoning {
                         self.after_start
