@@ -214,6 +214,7 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         # a single connector to load.
         # Propagated from scheduler to worker side via the connector metadata.
         self._extra_async_saves: dict[str, int] = {}
+        self._partial_tail_delayed_connectors: dict[str, set[int]] = {}
 
     @property
     def sub_connectors(self) -> list[KVConnectorBase_V1]:
@@ -587,6 +588,7 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         if self._extra_async_saves:
             metadata.extra_async_saves = self._extra_async_saves
             self._extra_async_saves = {}
+        self._partial_tail_delayed_connectors.clear()
         return metadata
 
     def update_connector_output(self, connector_output: KVConnectorOutput):
@@ -658,27 +660,37 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             [KVConnectorBase_V1], tuple[bool, dict[str, Any] | None]
         ],
     ) -> tuple[bool, dict[str, Any] | None]:
+        req_id = request.request_id
+        partial_tail_delayed = self._partial_tail_delayed_connectors.pop(req_id, set())
         async_saves = 0
         kv_txfer_params = None
-        for c in self._connectors:
-            async_save, txfer_params = per_connector_fn(c)
-            if async_save:
-                async_saves += 1
-            if txfer_params is not None:
-                if kv_txfer_params is not None:
-                    clashes = set(kv_txfer_params) & set(txfer_params)
-                    if clashes:
-                        raise RuntimeError(
-                            "Key clash in kv_transfer_params from multiple "
-                            f"connectors: {clashes}"
-                        )
-                    kv_txfer_params.update(txfer_params)
-                else:
-                    kv_txfer_params = txfer_params
-        if async_saves > 1:
-            self._extra_async_saves[request.request_id] = async_saves - 1
+        try:
+            for i, c in enumerate(self._connectors):
+                async_save, txfer_params = per_connector_fn(c)
+                if async_save or i in partial_tail_delayed:
+                    async_saves += 1
+                if txfer_params is not None:
+                    if kv_txfer_params is not None:
+                        clashes = set(kv_txfer_params) & set(txfer_params)
+                        if clashes:
+                            raise RuntimeError(
+                                "Key clash in kv_transfer_params from multiple "
+                                f"connectors: {clashes}"
+                            )
+                        kv_txfer_params.update(txfer_params)
+                    else:
+                        kv_txfer_params = txfer_params
+        except Exception:
+            self._extra_async_saves.pop(req_id, None)
+            self._requests_to_connector.pop(req_id, None)
+            raise
 
-        self._requests_to_connector.pop(request.request_id, None)
+        if async_saves > 1:
+            self._extra_async_saves[req_id] = async_saves - 1
+        else:
+            self._extra_async_saves.pop(req_id, None)
+
+        self._requests_to_connector.pop(req_id, None)
 
         return async_saves > 0, kv_txfer_params
 
@@ -698,11 +710,24 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         block_ids: tuple[list[int], ...],
         partial_tail_offloads: list[tuple[int, int, int]],
     ) -> bool:
-        accepted = [
-            c.register_finished_partial_tail(request, block_ids, partial_tail_offloads)
-            for c in self._connectors
-        ]
-        return any(accepted)
+        delayed = {
+            i
+            for i, c in enumerate(self._connectors)
+            if c.register_finished_partial_tail(
+                request, block_ids, partial_tail_offloads
+            )
+        }
+        req_id = request.request_id
+        if delayed:
+            self._partial_tail_delayed_connectors[req_id] = delayed
+            if len(delayed) > 1:
+                self._extra_async_saves[req_id] = len(delayed) - 1
+            else:
+                self._extra_async_saves.pop(req_id, None)
+        else:
+            self._partial_tail_delayed_connectors.pop(req_id, None)
+            self._extra_async_saves.pop(req_id, None)
+        return bool(delayed)
 
     def request_finished_all_groups(
         self,

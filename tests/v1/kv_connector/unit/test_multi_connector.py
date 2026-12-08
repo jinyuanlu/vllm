@@ -237,7 +237,9 @@ def test_register_finished_partial_tail_notifies_every_connector():
     first.register_finished_partial_tail.return_value = True
     second.register_finished_partial_tail.return_value = False
     connector._connectors = [first, second]
-    request = MagicMock()
+    connector._partial_tail_delayed_connectors = {}
+    connector._extra_async_saves = {}
+    request = MagicMock(request_id="req-1")
     block_ids = ([1], [2])
     offloads = [(1, 2, 12)]
 
@@ -248,6 +250,216 @@ def test_register_finished_partial_tail_notifies_every_connector():
     second.register_finished_partial_tail.assert_called_once_with(
         request, block_ids, offloads
     )
+
+
+@pytest.mark.parametrize("use_hma", [False, True])
+@pytest.mark.parametrize("same_step_completion", [False, True])
+def test_partial_tail_and_request_finished_extra_async_saves_per_child(
+    use_hma: bool, same_step_completion: bool
+):
+    """Per-child OR across partial-tail and request-finished async saves.
+
+    Every sub-connector delaying freeing via `register_finished_partial_tail`,
+    `request_finished[_all_groups]`, or both emits `finished_sending` once:
+    - Disjoint children (one via partial-tail, one via request_finished) must
+      record `extra_async_saves = 1` so blocks stay pinned until both finish.
+    - A single child returning True from both hooks must be counted once, not
+      twice.
+    """
+    from vllm.distributed.kv_transfer.kv_connector.v1.base import (
+        KVConnectorTransferResults,
+    )
+
+    names = (
+        ["MockHMAConnector", "MockHMAConnector"]
+        if use_hma
+        else ["MockConnector", "MockConnector"]
+    )
+    sched_mc = _make_multi_connector(names)
+    work_mc = _make_multi_connector(names)
+    sched_mc._role = KVConnectorRole.SCHEDULER
+    req = MagicMock(request_id="req-disjoint")
+    blocks = ([1], [2]) if use_hma else ([1],)
+    offloads = [(1, 2, 8)]
+
+    def set_child_hooks(
+        c: MagicMock, *, tail: bool, fin: bool, params: dict[str, Any] | None = None
+    ) -> None:
+        c.register_finished_partial_tail.return_value = tail
+        c.request_finished.return_value = (fin, params)
+        if use_hma:
+            c.request_finished_all_groups.return_value = (fin, params)
+
+    # Case 1: Child 0 delays via partial-tail only; Child 1 via request_finished.
+    set_child_hooks(sched_mc._connectors[0], tail=True, fin=False)
+    set_child_hooks(sched_mc._connectors[1], tail=False, fin=True)
+
+    partial_delay = sched_mc.register_finished_partial_tail(req, blocks, offloads)
+    fin_delay, _ = sched_mc.request_finished_all_groups(req, blocks)
+    assert (partial_delay or fin_delay) is True
+
+    meta = sched_mc.build_connector_meta(MagicMock())
+    assert meta.extra_async_saves == {"req-disjoint": 1}
+    assert not sched_mc._extra_async_saves
+    work_mc.bind_connector_metadata(meta)
+
+    if same_step_completion:
+        work_mc._connectors[
+            0
+        ].get_transfer_results.return_value = KVConnectorTransferResults(
+            finished_sending={"req-disjoint"}
+        )
+        work_mc._connectors[
+            1
+        ].get_transfer_results.return_value = KVConnectorTransferResults(
+            finished_sending={"req-disjoint"}
+        )
+        res = work_mc.get_transfer_results({"req-disjoint"})
+        assert res.finished_sending == {"req-disjoint"}
+    else:
+        work_mc._connectors[
+            0
+        ].get_transfer_results.return_value = KVConnectorTransferResults(
+            finished_sending={"req-disjoint"}
+        )
+        work_mc._connectors[
+            1
+        ].get_transfer_results.return_value = KVConnectorTransferResults()
+        assert work_mc.get_transfer_results({"req-disjoint"}).finished_sending == set()
+
+        work_mc._connectors[
+            0
+        ].get_transfer_results.return_value = KVConnectorTransferResults()
+        work_mc._connectors[
+            1
+        ].get_transfer_results.return_value = KVConnectorTransferResults(
+            finished_sending={"req-disjoint"}
+        )
+        assert work_mc.get_transfer_results({"req-disjoint"}).finished_sending == {
+            "req-disjoint"
+        }
+
+    assert not work_mc._extra_async_saves
+    # No duplicate finished_sending after all children have reported.
+    work_mc._connectors[
+        0
+    ].get_transfer_results.return_value = KVConnectorTransferResults()
+    work_mc._connectors[
+        1
+    ].get_transfer_results.return_value = KVConnectorTransferResults()
+    assert work_mc.get_transfer_results({"req-disjoint"}).finished_sending == set()
+
+    # Case 2: Single child returns True from BOTH hooks -> must count as 1, not 2.
+    req_dual = MagicMock(request_id="req-dual")
+    set_child_hooks(sched_mc._connectors[0], tail=True, fin=True)
+    set_child_hooks(sched_mc._connectors[1], tail=False, fin=False)
+
+    assert sched_mc.register_finished_partial_tail(req_dual, blocks, offloads) is True
+    assert sched_mc.request_finished_all_groups(req_dual, blocks) == (True, None)
+
+    meta_dual = sched_mc.build_connector_meta(MagicMock())
+    assert meta_dual.extra_async_saves is None
+    work_mc.bind_connector_metadata(meta_dual)
+
+    work_mc._connectors[
+        0
+    ].get_transfer_results.return_value = KVConnectorTransferResults(
+        finished_sending={"req-dual"}
+    )
+    assert work_mc.get_transfer_results({"req-dual"}).finished_sending == {"req-dual"}
+    assert not work_mc._extra_async_saves
+
+
+def test_partial_tail_only_multi_child_and_three_child_mix():
+    """Multiple children delaying via partial-tail alone (with or without a
+    subsequent `request_finished`) and 3-child mixed hooks count distinct
+    delaying children exactly once."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.base import (
+        KVConnectorTransferResults,
+    )
+
+    sched_mc = _make_multi_connector(
+        ["MockConnector", "MockConnector", "MockConnector"]
+    )
+    work_mc = _make_multi_connector(["MockConnector", "MockConnector", "MockConnector"])
+    sched_mc._role = KVConnectorRole.SCHEDULER
+    blocks = ([1],)
+    offloads = [(1, 2, 8)]
+
+    # 3-child mix: child 0 returns True in both, child 1 only in partial_tail,
+    # child 2 in neither -> 2 distinct delaying children (extra_async_saves=1).
+    for idx, (tail, fin) in enumerate([(True, True), (True, False), (False, False)]):
+        sched_mc._connectors[idx].register_finished_partial_tail.return_value = tail
+        sched_mc._connectors[idx].request_finished.return_value = (fin, None)
+
+    req_mix = MagicMock(request_id="req-3mix")
+    assert sched_mc.register_finished_partial_tail(req_mix, blocks, offloads) is True
+    assert sched_mc.request_finished(req_mix, [1]) == (True, None)
+    meta_mix = sched_mc.build_connector_meta(MagicMock())
+    assert meta_mix.extra_async_saves == {"req-3mix": 1}
+
+    # Standalone partial-tail call (without calling request_finished) still
+    # tracks extra_async_saves across 2+ delaying children and clears cleanly
+    # when metadata is built.
+    req_standalone = MagicMock(request_id="req-standalone")
+    for idx, tail in enumerate([True, False, True]):
+        sched_mc._connectors[idx].register_finished_partial_tail.return_value = tail
+    assert (
+        sched_mc.register_finished_partial_tail(req_standalone, blocks, offloads)
+        is True
+    )
+    meta_standalone = sched_mc.build_connector_meta(MagicMock())
+    assert meta_standalone.extra_async_saves == {"req-standalone": 1}
+    assert not sched_mc._partial_tail_delayed_connectors
+
+    work_mc.bind_connector_metadata(meta_standalone)
+    work_mc._connectors[
+        0
+    ].get_transfer_results.return_value = KVConnectorTransferResults(
+        finished_sending={"req-standalone"}
+    )
+    for idx in (1, 2):
+        work_mc._connectors[
+            idx
+        ].get_transfer_results.return_value = KVConnectorTransferResults()
+    assert work_mc.get_transfer_results({"req-standalone"}).finished_sending == set()
+
+    work_mc._connectors[
+        0
+    ].get_transfer_results.return_value = KVConnectorTransferResults()
+    work_mc._connectors[
+        2
+    ].get_transfer_results.return_value = KVConnectorTransferResults(
+        finished_sending={"req-standalone"}
+    )
+    assert work_mc.get_transfer_results({"req-standalone"}).finished_sending == {
+        "req-standalone"
+    }
+    assert not work_mc._extra_async_saves
+
+
+def test_request_finished_clash_cleans_up_per_request_tracking():
+    """Key clash in kv_transfer_params must not leak per-request state."""
+    sched_mc = _make_multi_connector(["MockConnector", "MockConnector"])
+    sched_mc._role = KVConnectorRole.SCHEDULER
+    req = MagicMock(request_id="req-clash")
+    sched_mc._requests_to_connector["req-clash"] = 0
+    sched_mc._connectors[0].register_finished_partial_tail.return_value = True
+    sched_mc._connectors[1].register_finished_partial_tail.return_value = True
+    sched_mc._connectors[0].request_finished.return_value = (True, {"k": 1})
+    sched_mc._connectors[1].request_finished.return_value = (True, {"k": 2})
+
+    sched_mc.register_finished_partial_tail(req, ([1],), [(1, 2, 8)])
+    with pytest.raises(RuntimeError, match="Key clash"):
+        sched_mc.request_finished(req, [1])
+
+    assert "req-clash" not in sched_mc._extra_async_saves
+    assert "req-clash" not in sched_mc._requests_to_connector
+    assert sched_mc.build_connector_meta(MagicMock()).extra_async_saves is None
+    # Subsequent call must not inherit stale partial-tail state.
+    sched_mc._connectors[0].request_finished.return_value = (False, None)
+    sched_mc._connectors[1].request_finished.return_value = (False, None)
+    assert sched_mc.request_finished(req, [1]) == (False, None)
 
 
 @pytest.fixture
